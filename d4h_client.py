@@ -97,6 +97,72 @@ class D4HClient:
 
         return payload
 
+    def post_request(
+        self,
+        endpoint: str,
+        json_data: dict[str, Any] | list[Any] | None = None,
+        query: dict[str, Any] | None = None,
+        *,
+        nocontext: bool = False,
+    ) -> Any:
+        if endpoint.startswith("/"):
+            endpoint = endpoint[1:]
+
+        if not nocontext:
+            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
+
+        resp = requests.post(
+            self.BASE_URL + endpoint,
+            headers=self._headers,
+            params=query,
+            json=json_data,
+            timeout=60,
+        )
+        try:
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError:
+            raise D4HAPIError(resp.status_code, resp.text) from None
+
+        if resp.content:
+            try:
+                return resp.json()
+            except ValueError:
+                return resp.text
+        return None
+
+    def patch_request(
+        self,
+        endpoint: str,
+        json_data: dict[str, Any] | list[Any] | None = None,
+        query: dict[str, Any] | None = None,
+        *,
+        nocontext: bool = False,
+    ) -> Any:
+        if endpoint.startswith("/"):
+            endpoint = endpoint[1:]
+
+        if not nocontext:
+            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
+
+        resp = requests.patch(
+            self.BASE_URL + endpoint,
+            headers=self._headers,
+            params=query,
+            json=json_data,
+            timeout=60,
+        )
+        try:
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError:
+            raise D4HAPIError(resp.status_code, resp.text) from None
+
+        if resp.content:
+            try:
+                return resp.json()
+            except ValueError:
+                return resp.text
+        return None
+
     def list_members(
         self,
         *,
@@ -112,24 +178,234 @@ class D4HClient:
             raise D4HAPIError(0, f"Expected member list, got {type(result)}")
         return result
 
-    def list_incidents(
+    def list_tags(
+        self,
+        *,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        """List all tags in the current context."""
+        query: dict[str, Any] = {"size": size, **extra_query}
+        result = self.get_request("tags", query=query)
+        if not isinstance(result, list):
+            raise D4HAPIError(0, f"Expected tag list, got {type(result)}")
+        return result
+
+    def get_tag_catalog(self) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
+        """
+        Fetch all tags and return two dictionaries:
+          - (lowercase title) -> tag dict
+          - (tag id) -> tag dict
+        """
+        by_title: dict[str, dict[str, Any]] = {}
+        by_id: dict[int, dict[str, Any]] = {}
+        for tag in self.list_tags():
+            t_id = tag.get("id")
+            title = (tag.get("title") or "").strip()
+            if t_id is not None:
+                by_id[int(t_id)] = tag
+            if title:
+                by_title[title.lower()] = tag
+        return by_title, by_id
+
+    @staticmethod
+    def normalize_activity_kind(kind: str) -> str:
+        """Normalize kind to plural form ('event' -> 'events', etc.)."""
+        k = kind.strip().lower()
+        if k in ("event", "events"):
+            return "events"
+        if k in ("incident", "incidents"):
+            return "incidents"
+        if k in ("exercise", "exercises"):
+            return "exercises"
+        raise ValueError(f"Unknown activity kind: {kind}. Expected event, incident, or exercise.")
+
+    def list_events(
         self,
         *,
         after: str | None = None,
         before: str | None = None,
+        draft_status: str | list[str] | None = None,
+        tag_id: int | None = None,
+        tag_bundle_id: int | None = None,
         size: int = DEFAULT_PAGE_SIZE,
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
-        """List incidents with optional after/before ISO date filters."""
+        """List events with optional date, status, and tag filters."""
         query: dict[str, Any] = {"size": size, **extra_query}
         if after is not None:
             query["after"] = after
         if before is not None:
             query["before"] = before
+        if draft_status is not None:
+            query["draft_status"] = draft_status
+        if tag_id is not None:
+            query["tag_id"] = tag_id
+        if tag_bundle_id is not None:
+            query["tag_bundle_id"] = tag_bundle_id
+        result = self.get_request("events", query=query)
+        if not isinstance(result, list):
+            raise D4HAPIError(0, f"Expected event list, got {type(result)}")
+        return result
+
+    def list_exercises(
+        self,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        draft_status: str | list[str] | None = None,
+        tag_id: int | None = None,
+        tag_bundle_id: int | None = None,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        """List exercises with optional date, status, and tag filters."""
+        query: dict[str, Any] = {"size": size, **extra_query}
+        if after is not None:
+            query["after"] = after
+        if before is not None:
+            query["before"] = before
+        if draft_status is not None:
+            query["draft_status"] = draft_status
+        if tag_id is not None:
+            query["tag_id"] = tag_id
+        if tag_bundle_id is not None:
+            query["tag_bundle_id"] = tag_bundle_id
+        result = self.get_request("exercises", query=query)
+        if not isinstance(result, list):
+            raise D4HAPIError(0, f"Expected exercise list, got {type(result)}")
+        return result
+
+    def list_incidents(
+        self,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        draft_status: str | list[str] | None = None,
+        tag_id: int | None = None,
+        tag_bundle_id: int | None = None,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        """List incidents with optional date, status, and tag filters."""
+        query: dict[str, Any] = {"size": size, **extra_query}
+        if after is not None:
+            query["after"] = after
+        if before is not None:
+            query["before"] = before
+        if draft_status is not None:
+            query["draft_status"] = draft_status
+        if tag_id is not None:
+            query["tag_id"] = tag_id
+        if tag_bundle_id is not None:
+            query["tag_bundle_id"] = tag_bundle_id
         result = self.get_request("incidents", query=query)
         if not isinstance(result, list):
             raise D4HAPIError(0, f"Expected incident list, got {type(result)}")
         return result
+
+    def list_activities(
+        self,
+        kind: str,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        draft_status: str | list[str] | None = None,
+        tag_id: int | None = None,
+        tag_bundle_id: int | None = None,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        """Dispatch query to list_events, list_incidents, or list_exercises."""
+        normalized = self.normalize_activity_kind(kind)
+        if normalized == "events":
+            return self.list_events(
+                after=after,
+                before=before,
+                draft_status=draft_status,
+                tag_id=tag_id,
+                tag_bundle_id=tag_bundle_id,
+                size=size,
+                **extra_query,
+            )
+        if normalized == "incidents":
+            return self.list_incidents(
+                after=after,
+                before=before,
+                draft_status=draft_status,
+                tag_id=tag_id,
+                tag_bundle_id=tag_bundle_id,
+                size=size,
+                **extra_query,
+            )
+        if normalized == "exercises":
+            return self.list_exercises(
+                after=after,
+                before=before,
+                draft_status=draft_status,
+                tag_id=tag_id,
+                tag_bundle_id=tag_bundle_id,
+                size=size,
+                **extra_query,
+            )
+        raise ValueError(f"Unsupported kind: {kind}")
+
+    def set_activity_tags(
+        self,
+        team_id: int | str,
+        kind: str,
+        activity_id: int | str,
+        tag_ids: list[int],
+    ) -> dict[str, Any]:
+        """
+        Set the complete list of tag IDs on an activity (event, incident, exercise).
+        Uses POST /v3/team/{teamId}/{kind}/{activityId}/tags
+        """
+        normalized_kind = self.normalize_activity_kind(kind)
+        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/tags"
+        return self.post_request(
+            endpoint,
+            json_data={"tagIds": [int(t) for t in tag_ids]},
+            nocontext=True,
+        )
+
+    def set_activity_published(
+        self,
+        team_id: int | str,
+        kind: str,
+        activity_id: int | str,
+        published: bool,
+    ) -> dict[str, Any]:
+        """
+        Change published status of an activity.
+        Uses POST /v3/team/{teamId}/{kind}/{activityId}/publish
+        """
+        normalized_kind = self.normalize_activity_kind(kind)
+        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/publish"
+        return self.post_request(
+            endpoint,
+            json_data={"published": bool(published)},
+            nocontext=True,
+        )
+
+    def set_activity_approval(
+        self,
+        team_id: int | str,
+        kind: str,
+        activity_id: int | str,
+        approval: bool,
+    ) -> dict[str, Any]:
+        """
+        Change approval readiness of an activity.
+        Uses POST /v3/team/{teamId}/{kind}/{activityId}/approval
+        """
+        normalized_kind = self.normalize_activity_kind(kind)
+        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/approval"
+        return self.post_request(
+            endpoint,
+            json_data={"approval": bool(approval)},
+            nocontext=True,
+        )
 
     def get_members_by_email(self) -> dict[str, dict[str, Any]]:
         """All org members indexed by lowercase email."""
