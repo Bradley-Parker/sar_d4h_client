@@ -238,7 +238,12 @@ class D4HClient:
 
             if resp.status_code >= 400:
                 trace_id = resp.headers.get("x-trace-id") or resp.headers.get("X-Trace-Id")
-                raise D4HAPIError(resp.status_code, resp.text, trace_id=trace_id)
+                raise D4HAPIError(
+                    resp.status_code,
+                    resp.text,
+                    trace_id=trace_id,
+                    request=f"{method.upper()} {url} params={query!r}",
+                )
 
             return resp
 
@@ -887,11 +892,18 @@ class D4HClient:
 
 
 class D4HAPIError(Exception):
-    def __init__(self, status_code: int, body: str, *, trace_id: str | None = None):
+    def __init__(
+        self,
+        status_code: int,
+        body: str,
+        *,
+        trace_id: str | None = None,
+        request: str | None = None,
+    ):
         self.status_code = status_code
         self.body = body
         self.trace_id = trace_id
-        if trace_id:
-            super().__init__(f"D4H API {status_code} (x-trace-id: {trace_id}): {body[:500]}")
-        else:
-            super().__init__(f"D4H API {status_code}: {body[:500]}")
+        self.request = request
+        trace = f" (x-trace-id: {trace_id})" if trace_id else ""
+        req = f" [{request}]" if request else ""
+        super().__init__(f"D4H API {status_code}{trace}{req}: {body[:2000]}")
