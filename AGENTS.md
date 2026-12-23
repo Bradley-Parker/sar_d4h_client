@@ -22,7 +22,7 @@ Consumers install this package editable (`pip install -e ../sar_d4h_client`). So
 
 ## Auth reminder
 
-`D4H_PAT` is required. Context: args → `D4H_CONTEXT`/`D4H_CONTEXT_ID` → `whoami`. Team exclusions for operational roster come from `exclude_teams=` or `D4HClient.EXCLUDED_TEAMS`; do not import consumer `sar_config` into this package.
+`D4H_PAT` is required. Context: args → `D4H_CONTEXT`/`D4H_CONTEXT_ID` → `whoami`. If `D4H_CONTEXT` is set without `D4H_CONTEXT_ID`, `resolve_context(required_context=...)` enforces that type instead of falling back. Optional `D4H_BASE_URL` and `D4H_USER_AGENT` override defaults. All list helpers use `get_paginated()` (including `totalSize == -1`), and `_request()` retries `429`/`503` honoring `Retry-After` while capturing `x-trace-id` on `D4HAPIError`. Team exclusions for operational roster come from `exclude_teams=` or `D4HClient.EXCLUDED_TEAMS`; do not import consumer `sar_config` into this package.
 
 ## D4H API v3 & Costing Architecture Reference
 

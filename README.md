@@ -106,16 +106,20 @@ roster = client.get_operational_members(
 
 | API | Purpose |
 |-----|---------|
-| `D4HClient(...)` | Auth + context resolution |
-| `get_request` / `list_members` / `get_member` | Core HTTP + members |
-| `list_incidents` | Query incidents with `after`/`before` date filters |
+| `D4HClient(...)` | Auth (`User-Agent`, `base_url`), `Session`, `429`/`503` `Retry-After` backoff, context resolution |
+| `get_request` / `post_request` / `patch_request` | Core HTTP helpers (`x-trace-id` captured on errors) |
+| `get_paginated` | Full multi-page list fetching (handles `totalSize == -1` and duplicate IDs) |
+| `list_members` / `get_member` | Paginated member listing and single-member fetch |
+| `list_tags` | Paginated tag catalog listing |
+| `list_events` / `list_exercises` / `list_incidents` / `list_activities` | Paginated activity queries with date, status, and tag filters |
+| `set_activity_tags` / `set_activity_published` / `set_activity_approval` | Team-scoped activity write endpoints with ID validation |
 | `get_members_by_email` / `get_members_by_name_keys` | Indexes for matching |
 | `get_team` / `get_team_id_to_title` | Team metadata |
 | `whoami` / `resolve_context` | Context discovery |
 | `get_operational_members` | Normalized operational roster |
-| `get_all_attendees` / `get_attendee_member_details` | Incident attendance |
+| `get_all_attendees` / `get_attendee_member_details` | Paginated incident attendance |
 | `member_email` / `member_name` | Field helpers |
-| `D4HAPIError` | HTTP / payload errors |
+| `D4HAPIError` | HTTP / payload errors (with `trace_id`) |
 | `name_utils.*` | Loose “Last, First” ↔ “First Last” keys |
 
 ### Env vars
@@ -123,14 +127,16 @@ roster = client.get_operational_members(
 | Variable | Purpose |
 |----------|---------|
 | `D4H_PAT` | API personal access token (required for API v3) |
-| `D4H_CONTEXT` | Optional, e.g. `organisation` |
-| `D4H_CONTEXT_ID` | Optional context id |
+| `D4H_CONTEXT` | Optional, e.g. `organisation` or `team` (enforces that context type if `D4H_CONTEXT_ID` is unset) |
+| `D4H_CONTEXT_ID` | Optional context id (requires `D4H_CONTEXT`) |
+| `D4H_BASE_URL` | Optional API v3 base URL override (default: `https://api.team-manager.ca.d4h.com/v3/`) |
+| `D4H_USER_AGENT` | Optional identifying `User-Agent` header override |
 | `D4H_SESSION_COOKIES` | Web session cookies string (for undocumented costing Web API) |
 | `D4H_USERNAME` | Web login username (alternative to session cookies) |
 | `D4H_PASSWORD` | Web login password (alternative to session cookies) |
 | `D4H_SUBDOMAIN` | D4H team subdomain (default: `nbgsara` or `yorksunbury`) |
 
-Context resolution order: constructor args → env vars → `whoami` (prefer organisation).
+Context resolution order: constructor args → env vars → `whoami` (prefer organisation unless `D4H_CONTEXT=team` / `context="team"` is specified).
 
 ### Probe & Costing PoC
 

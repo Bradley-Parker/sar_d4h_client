@@ -11,23 +11,33 @@ D4H_CONTEXT + D4H_CONTEXT_ID, else resolve via whoami (prefer organisation).
 
 from __future__ import annotations
 
+import email.utils
 import os
-from datetime import date, datetime
+import re
+import time
+from datetime import date, datetime, timezone
 from typing import Any
 
 import requests
 
 from name_utils import name_match_keys
 
+_GLOBAL_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_MAX_INT32 = 2147483647
+_VALID_CONTEXTS = ("team", "organisation", "admin")
+
 
 class D4HClient:
     BASE_URL = "https://api.team-manager.ca.d4h.com/v3/"
+    DEFAULT_USER_AGENT = "sar-d4h-client/0.1.0 (+https://github.com/Bradley-Parker/sar_d4h_client)"
     OPERATIONAL_STATUS = "OPERATIONAL"
     NON_OPERATIONAL_STATUS = "NON_OPERATIONAL"
     OBSERVER_STATUS = "OBSERVER"
     RETIRED_STATUS = "RETIRED"
     REMOVABLE_STATUSES = frozenset({NON_OPERATIONAL_STATUS, RETIRED_STATUS})
     DEFAULT_PAGE_SIZE = 1000
+    DEFAULT_MAX_RETRIES = 4
+    DEFAULT_TIMEOUT = 60
     # Default team-title substrings to drop from operational roster helpers.
     # Callers can override via get_operational_members(exclude_teams=...).
     EXCLUDED_TEAMS = ("Restigouche",)
@@ -37,24 +47,138 @@ class D4HClient:
         pat: str | None = None,
         context: str | None = None,
         context_id: str | None = None,
+        *,
+        base_url: str | None = None,
+        user_agent: str | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        session: requests.Session | None = None,
     ):
         self._pat = pat or os.environ.get("D4H_PAT", "")
         if not self._pat:
             raise ValueError("D4H PAT required: pass pat= or set D4H_PAT env var")
 
-        self._headers = {"Authorization": f"Bearer {self._pat}"}
+        self.base_url = (
+            (base_url or os.environ.get("D4H_BASE_URL") or self.BASE_URL).strip().rstrip("/") + "/"
+        )
+        ua = (user_agent or os.environ.get("D4H_USER_AGENT") or self.DEFAULT_USER_AGENT).strip()
+        self._headers = {
+            "Authorization": f"Bearer {self._pat}",
+            "User-Agent": ua,
+        }
+        self._max_retries = max(0, int(max_retries))
+        self._session = session or requests.Session()
 
-        if context and context_id:
-            self.context = context
-            self.context_id = str(context_id)
+        arg_ctx = "" if context is None else str(context).strip()
+        arg_ctx_id = "" if context_id is None else str(context_id).strip()
+        if arg_ctx or arg_ctx_id:
+            raw_ctx, target_id = arg_ctx, arg_ctx_id
         else:
-            env_context = os.environ.get("D4H_CONTEXT", "").strip()
-            env_context_id = os.environ.get("D4H_CONTEXT_ID", "").strip()
-            if env_context and env_context_id:
-                self.context = env_context
-                self.context_id = env_context_id
-            else:
-                self.context, self.context_id = self.resolve_context()
+            raw_ctx = os.environ.get("D4H_CONTEXT", "").strip()
+            target_id = os.environ.get("D4H_CONTEXT_ID", "").strip()
+
+        target_ctx = raw_ctx.lower()
+        if target_ctx and target_ctx not in _VALID_CONTEXTS:
+            raise ValueError(
+                f"Invalid D4H context '{raw_ctx}'. Expected 'team' or 'organisation'."
+            )
+
+        if target_ctx and target_id:
+            self.context = target_ctx
+            self.context_id = target_id
+        elif target_id and not target_ctx:
+            raise ValueError(
+                "D4H context ('team' or 'organisation') is required when context_id is provided."
+            )
+        elif target_ctx and not target_id:
+            self.context, self.context_id = self.resolve_context(required_context=target_ctx)
+        else:
+            self.context, self.context_id = self.resolve_context()
+
+    @staticmethod
+    def _parse_retry_after(value: str | None) -> float | None:
+        if not value:
+            return None
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            seconds = float(raw)
+        except ValueError:
+            try:
+                target = email.utils.parsedate_to_datetime(raw)
+            except (TypeError, ValueError, IndexError):
+                return None
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            seconds = (target - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, min(seconds, 60.0))
+
+    @staticmethod
+    def _validate_positive_int(value: int | str, field_name: str) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be a positive integer, got bool {value!r}.")
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be a positive integer, got {value!r}.") from exc
+        if parsed <= 0 or parsed > _MAX_INT32:
+            raise ValueError(
+                f"{field_name} must be between 1 and {_MAX_INT32}, got {parsed}."
+            )
+        return parsed
+
+    @classmethod
+    def _validate_team_identifier(
+        cls,
+        value: int | str,
+        *,
+        allow_global_id: bool = False,
+    ) -> str:
+        if allow_global_id and isinstance(value, str) and _GLOBAL_ID_RE.match(value.strip()):
+            return value.strip()
+        return str(cls._validate_positive_int(value, "team_id"))
+
+    def _build_url(self, endpoint: str, *, nocontext: bool = False) -> str:
+        if endpoint.startswith("/"):
+            endpoint = endpoint[1:]
+        if not nocontext:
+            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
+        return self.base_url + endpoint
+
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        *,
+        query: dict[str, Any] | None = None,
+        json_data: Any = None,
+        nocontext: bool = False,
+    ) -> requests.Response:
+        url = self._build_url(endpoint, nocontext=nocontext)
+
+        for attempt in range(self._max_retries + 1):
+            resp = self._session.request(
+                method,
+                url,
+                headers=self._headers,
+                params=query,
+                json=json_data,
+                timeout=self.DEFAULT_TIMEOUT,
+            )
+            if resp.status_code in (429, 503) and attempt < self._max_retries:
+                delay = self._parse_retry_after(resp.headers.get("Retry-After"))
+                if delay is None:
+                    delay = min(2.0 ** attempt, 30.0)
+                time.sleep(delay)
+                continue
+
+            if resp.status_code >= 400:
+                trace_id = resp.headers.get("x-trace-id") or resp.headers.get("X-Trace-Id")
+                raise D4HAPIError(resp.status_code, resp.text, trace_id=trace_id)
+
+            return resp
+
+        raise AssertionError("Unreachable retry loop exit")
 
     def get_request(
         self,
@@ -63,23 +187,7 @@ class D4HClient:
         *,
         nocontext: bool = False,
     ) -> Any:
-        if endpoint.startswith("/"):
-            endpoint = endpoint[1:]
-
-        if not nocontext:
-            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
-
-        resp = requests.get(
-            self.BASE_URL + endpoint,
-            headers=self._headers,
-            params=query,
-            timeout=60,
-        )
-        try:
-            resp.raise_for_status()
-        except requests.exceptions.HTTPError:
-            raise D4HAPIError(resp.status_code, resp.text) from None
-
+        resp = self._request("GET", endpoint, query=query, nocontext=nocontext)
         payload = resp.json()
 
         # Return results list when paginated wrapper present
@@ -87,15 +195,84 @@ class D4HClient:
             total_size = payload.get("totalSize", 0)
             page_size = payload.get("pageSize", 0)
             results = payload["results"]
-            if total_size and page_size and total_size > page_size and len(results) >= page_size:
+            if (
+                isinstance(results, list)
+                and page_size
+                and len(results) >= page_size
+                and (
+                    (isinstance(total_size, int) and total_size > page_size)
+                    or total_size == -1
+                )
+            ):
                 raise D4HAPIError(
                     0,
                     f"Response truncated: totalSize={total_size} pageSize={page_size}. "
-                    "Increase size param or add paging.",
+                    "Increase size param or use get_paginated().",
                 )
             return results
 
         return payload
+
+    def get_paginated(
+        self,
+        endpoint: str,
+        query: dict[str, Any] | None = None,
+        *,
+        size: int = DEFAULT_PAGE_SIZE,
+        nocontext: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Fetch all pages of a paginated D4H list endpoint, handling totalSize == -1."""
+        page_size_req = self._validate_positive_int(size, "size")
+        base_query = dict(query or {})
+        base_query.pop("page", None)
+        base_query["size"] = page_size_req
+
+        all_items: list[dict[str, Any]] = []
+        seen_ids: set[Any] = set()
+        raw_count = 0
+        page = 0
+
+        while True:
+            page_query = {**base_query, "page": page}
+            resp = self._request("GET", endpoint, query=page_query, nocontext=nocontext)
+            payload = resp.json()
+
+            if isinstance(payload, list):
+                return payload
+
+            if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+                raise D4HAPIError(0, f"Expected paginated response for {endpoint}, got {type(payload)}")
+
+            batch = payload["results"]
+            total_size = payload.get("totalSize")
+            reported_page_size = payload.get("pageSize")
+            effective_page_size = (
+                reported_page_size
+                if isinstance(reported_page_size, int) and reported_page_size > 0
+                else page_size_req
+            )
+
+            for item in batch:
+                if isinstance(item, dict) and "id" in item:
+                    item_id = item["id"]
+                    if item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                all_items.append(item)
+
+            raw_count += len(batch)
+
+            if not batch:
+                break
+            if isinstance(total_size, int) and total_size >= 0:
+                if raw_count >= total_size or len(batch) < effective_page_size:
+                    break
+            elif len(batch) < effective_page_size:
+                break
+
+            page += 1
+
+        return all_items
 
     def post_request(
         self,
@@ -105,24 +282,13 @@ class D4HClient:
         *,
         nocontext: bool = False,
     ) -> Any:
-        if endpoint.startswith("/"):
-            endpoint = endpoint[1:]
-
-        if not nocontext:
-            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
-
-        resp = requests.post(
-            self.BASE_URL + endpoint,
-            headers=self._headers,
-            params=query,
-            json=json_data,
-            timeout=60,
+        resp = self._request(
+            "POST",
+            endpoint,
+            query=query,
+            json_data=json_data,
+            nocontext=nocontext,
         )
-        try:
-            resp.raise_for_status()
-        except requests.exceptions.HTTPError:
-            raise D4HAPIError(resp.status_code, resp.text) from None
-
         if resp.content:
             try:
                 return resp.json()
@@ -138,24 +304,13 @@ class D4HClient:
         *,
         nocontext: bool = False,
     ) -> Any:
-        if endpoint.startswith("/"):
-            endpoint = endpoint[1:]
-
-        if not nocontext:
-            endpoint = f"{self.context}/{self.context_id}/{endpoint}"
-
-        resp = requests.patch(
-            self.BASE_URL + endpoint,
-            headers=self._headers,
-            params=query,
-            json=json_data,
-            timeout=60,
+        resp = self._request(
+            "PATCH",
+            endpoint,
+            query=query,
+            json_data=json_data,
+            nocontext=nocontext,
         )
-        try:
-            resp.raise_for_status()
-        except requests.exceptions.HTTPError:
-            raise D4HAPIError(resp.status_code, resp.text) from None
-
         if resp.content:
             try:
                 return resp.json()
@@ -170,13 +325,10 @@ class D4HClient:
         size: int = DEFAULT_PAGE_SIZE,
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
-        query: dict[str, Any] = {"size": size, **extra_query}
+        query: dict[str, Any] = {**extra_query}
         if status is not None:
             query["status"] = status
-        result = self.get_request("members", query=query)
-        if not isinstance(result, list):
-            raise D4HAPIError(0, f"Expected member list, got {type(result)}")
-        return result
+        return self.get_paginated("members", query=query, size=size)
 
     def list_tags(
         self,
@@ -185,28 +337,7 @@ class D4HClient:
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
         """List all tags in the current context."""
-        query: dict[str, Any] = {"size": size, **extra_query}
-        result = self.get_request("tags", query=query)
-        if not isinstance(result, list):
-            raise D4HAPIError(0, f"Expected tag list, got {type(result)}")
-        return result
-
-    def get_tag_catalog(self) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
-        """
-        Fetch all tags and return two dictionaries:
-          - (lowercase title) -> tag dict
-          - (tag id) -> tag dict
-        """
-        by_title: dict[str, dict[str, Any]] = {}
-        by_id: dict[int, dict[str, Any]] = {}
-        for tag in self.list_tags():
-            t_id = tag.get("id")
-            title = (tag.get("title") or "").strip()
-            if t_id is not None:
-                by_id[int(t_id)] = tag
-            if title:
-                by_title[title.lower()] = tag
-        return by_title, by_id
+        return self.get_paginated("tags", query=extra_query, size=size)
 
     @staticmethod
     def normalize_activity_kind(kind: str) -> str:
@@ -220,6 +351,31 @@ class D4HClient:
             return "exercises"
         raise ValueError(f"Unknown activity kind: {kind}. Expected event, incident, or exercise.")
 
+    def _list_kind_activities(
+        self,
+        endpoint: str,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        draft_status: str | list[str] | None = None,
+        tag_id: int | None = None,
+        tag_bundle_id: int | None = None,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        query: dict[str, Any] = {**extra_query}
+        if after is not None:
+            query["after"] = after
+        if before is not None:
+            query["before"] = before
+        if draft_status is not None:
+            query["draft_status"] = draft_status
+        if tag_id is not None:
+            query["tag_id"] = tag_id
+        if tag_bundle_id is not None:
+            query["tag_bundle_id"] = tag_bundle_id
+        return self.get_paginated(endpoint, query=query, size=size)
+
     def list_events(
         self,
         *,
@@ -232,21 +388,16 @@ class D4HClient:
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
         """List events with optional date, status, and tag filters."""
-        query: dict[str, Any] = {"size": size, **extra_query}
-        if after is not None:
-            query["after"] = after
-        if before is not None:
-            query["before"] = before
-        if draft_status is not None:
-            query["draft_status"] = draft_status
-        if tag_id is not None:
-            query["tag_id"] = tag_id
-        if tag_bundle_id is not None:
-            query["tag_bundle_id"] = tag_bundle_id
-        result = self.get_request("events", query=query)
-        if not isinstance(result, list):
-            raise D4HAPIError(0, f"Expected event list, got {type(result)}")
-        return result
+        return self._list_kind_activities(
+            "events",
+            after=after,
+            before=before,
+            draft_status=draft_status,
+            tag_id=tag_id,
+            tag_bundle_id=tag_bundle_id,
+            size=size,
+            **extra_query,
+        )
 
     def list_exercises(
         self,
@@ -260,21 +411,16 @@ class D4HClient:
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
         """List exercises with optional date, status, and tag filters."""
-        query: dict[str, Any] = {"size": size, **extra_query}
-        if after is not None:
-            query["after"] = after
-        if before is not None:
-            query["before"] = before
-        if draft_status is not None:
-            query["draft_status"] = draft_status
-        if tag_id is not None:
-            query["tag_id"] = tag_id
-        if tag_bundle_id is not None:
-            query["tag_bundle_id"] = tag_bundle_id
-        result = self.get_request("exercises", query=query)
-        if not isinstance(result, list):
-            raise D4HAPIError(0, f"Expected exercise list, got {type(result)}")
-        return result
+        return self._list_kind_activities(
+            "exercises",
+            after=after,
+            before=before,
+            draft_status=draft_status,
+            tag_id=tag_id,
+            tag_bundle_id=tag_bundle_id,
+            size=size,
+            **extra_query,
+        )
 
     def list_incidents(
         self,
@@ -288,21 +434,16 @@ class D4HClient:
         **extra_query: Any,
     ) -> list[dict[str, Any]]:
         """List incidents with optional date, status, and tag filters."""
-        query: dict[str, Any] = {"size": size, **extra_query}
-        if after is not None:
-            query["after"] = after
-        if before is not None:
-            query["before"] = before
-        if draft_status is not None:
-            query["draft_status"] = draft_status
-        if tag_id is not None:
-            query["tag_id"] = tag_id
-        if tag_bundle_id is not None:
-            query["tag_bundle_id"] = tag_bundle_id
-        result = self.get_request("incidents", query=query)
-        if not isinstance(result, list):
-            raise D4HAPIError(0, f"Expected incident list, got {type(result)}")
-        return result
+        return self._list_kind_activities(
+            "incidents",
+            after=after,
+            before=before,
+            draft_status=draft_status,
+            tag_id=tag_id,
+            tag_bundle_id=tag_bundle_id,
+            size=size,
+            **extra_query,
+        )
 
     def list_activities(
         self,
@@ -361,11 +502,16 @@ class D4HClient:
         Set the complete list of tag IDs on an activity (event, incident, exercise).
         Uses POST /v3/team/{teamId}/{kind}/{activityId}/tags
         """
+        validated_team_id = self._validate_team_identifier(team_id, allow_global_id=False)
+        validated_activity_id = self._validate_positive_int(activity_id, "activity_id")
+        validated_tag_ids = list(
+            dict.fromkeys(self._validate_positive_int(t, "tag_id") for t in tag_ids)
+        )
         normalized_kind = self.normalize_activity_kind(kind)
-        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/tags"
+        endpoint = f"team/{validated_team_id}/{normalized_kind}/{validated_activity_id}/tags"
         return self.post_request(
             endpoint,
-            json_data={"tagIds": [int(t) for t in tag_ids]},
+            json_data={"tagIds": validated_tag_ids},
             nocontext=True,
         )
 
@@ -380,8 +526,10 @@ class D4HClient:
         Change published status of an activity.
         Uses POST /v3/team/{teamId}/{kind}/{activityId}/publish
         """
+        validated_team_id = self._validate_team_identifier(team_id, allow_global_id=True)
+        validated_activity_id = self._validate_positive_int(activity_id, "activity_id")
         normalized_kind = self.normalize_activity_kind(kind)
-        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/publish"
+        endpoint = f"team/{validated_team_id}/{normalized_kind}/{validated_activity_id}/publish"
         return self.post_request(
             endpoint,
             json_data={"published": bool(published)},
@@ -399,8 +547,10 @@ class D4HClient:
         Change approval readiness of an activity.
         Uses POST /v3/team/{teamId}/{kind}/{activityId}/approval
         """
+        validated_team_id = self._validate_team_identifier(team_id, allow_global_id=True)
+        validated_activity_id = self._validate_positive_int(activity_id, "activity_id")
         normalized_kind = self.normalize_activity_kind(kind)
-        endpoint = f"team/{team_id}/{normalized_kind}/{activity_id}/approval"
+        endpoint = f"team/{validated_team_id}/{normalized_kind}/{validated_activity_id}/approval"
         return self.post_request(
             endpoint,
             json_data={"approval": bool(approval)},
@@ -456,7 +606,12 @@ class D4HClient:
     def whoami(self) -> dict[str, Any]:
         return self.get_request("whoami", nocontext=True)
 
-    def resolve_context(self, *, prefer_organisation: bool = True) -> tuple[str, str]:
+    def resolve_context(
+        self,
+        *,
+        prefer_organisation: bool = True,
+        required_context: str | None = None,
+    ) -> tuple[str, str]:
         whoami_response = self.whoami()
 
         org_contexts: list[tuple[str, str]] = []
@@ -473,6 +628,30 @@ class D4HClient:
 
         org_contexts = list(dict.fromkeys(org_contexts))
         team_contexts = list(dict.fromkeys(team_contexts))
+
+        if required_context is not None:
+            req = required_context.strip().lower()
+            if req == "organisation":
+                if not org_contexts:
+                    raise ValueError("No organisation contexts available in whoami.")
+                if len(org_contexts) > 1:
+                    raise ValueError(
+                        f"Multiple organisation contexts ({len(org_contexts)}). "
+                        "Pass context= and context_id= explicitly."
+                    )
+                return org_contexts[0]
+            if req == "team":
+                if not team_contexts:
+                    raise ValueError("No team contexts available in whoami.")
+                if len(team_contexts) > 1:
+                    raise ValueError(
+                        f"Multiple team contexts ({len(team_contexts)}). "
+                        "Pass context= and context_id= explicitly."
+                    )
+                return team_contexts[0]
+            raise ValueError(
+                f"Cannot auto-resolve context '{required_context}'. Pass context_id= explicitly."
+            )
 
         if prefer_organisation and org_contexts:
             if len(org_contexts) > 1:
@@ -498,14 +677,14 @@ class D4HClient:
     # --- Attendance helpers ---
 
     def get_all_attendees(self, incident_id: int | str) -> list[dict[str, Any]]:
-        return self.get_request(
+        return self.get_paginated(
             "attendance",
             query={
                 "activity_id": incident_id,
                 "status": "ATTENDING",
                 "order": "desc",
-                "size": self.DEFAULT_PAGE_SIZE,
             },
+            size=self.DEFAULT_PAGE_SIZE,
         )
 
     def get_attendee_member_details(
@@ -634,7 +813,11 @@ class D4HClient:
 
 
 class D4HAPIError(Exception):
-    def __init__(self, status_code: int, body: str):
+    def __init__(self, status_code: int, body: str, *, trace_id: str | None = None):
         self.status_code = status_code
         self.body = body
-        super().__init__(f"D4H API {status_code}: {body[:500]}")
+        self.trace_id = trace_id
+        if trace_id:
+            super().__init__(f"D4H API {status_code} (x-trace-id: {trace_id}): {body[:500]}")
+        else:
+            super().__init__(f"D4H API {status_code}: {body[:500]}")

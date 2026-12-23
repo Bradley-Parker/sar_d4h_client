@@ -1,0 +1,239 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from d4h_client import D4HAPIError, D4HClient
+
+
+def _mock_response(status_code: int = 200, json_data=None, text: str = "", headers: dict | None = None):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.headers = headers or {}
+    resp.text = text
+    resp.content = b"body" if (json_data is not None or text) else b""
+    if json_data is not None:
+        resp.json.return_value = json_data
+    else:
+        resp.json.side_effect = ValueError("No JSON")
+    return resp
+
+
+def _make_client(session=None, **kwargs) -> D4HClient:
+    kwargs.setdefault("pat", "test-pat")
+    kwargs.setdefault("context", "team")
+    kwargs.setdefault("context_id", "123")
+    kwargs.setdefault("session", session or MagicMock())
+    return D4HClient(**kwargs)
+
+
+def test_default_user_agent_and_base_url():
+    session = MagicMock()
+    session.request.return_value = _mock_response(json_data={"ok": True})
+    client = _make_client(session=session)
+
+    client.get_request("teams/123")
+    _, kwargs = session.request.call_args
+    assert kwargs["headers"]["Authorization"] == "Bearer test-pat"
+    assert "sar-d4h-client/" in kwargs["headers"]["User-Agent"]
+    assert session.request.call_args.args[1] == "https://api.team-manager.ca.d4h.com/v3/team/123/teams/123"
+
+
+def test_custom_user_agent_and_base_url_env(monkeypatch):
+    monkeypatch.setenv("D4H_BASE_URL", "https://api.team-manager.us.d4h.com/v3")
+    monkeypatch.setenv("D4H_USER_AGENT", "custom-app/1.0 (+https://example.com)")
+    session = MagicMock()
+    session.request.return_value = _mock_response(json_data={"ok": True})
+    client = _make_client(session=session)
+
+    client.get_request("whoami", nocontext=True)
+    assert session.request.call_args.args[1] == "https://api.team-manager.us.d4h.com/v3/whoami"
+    assert session.request.call_args.kwargs["headers"]["User-Agent"] == "custom-app/1.0 (+https://example.com)"
+
+
+def test_partial_env_context_enforces_team(monkeypatch):
+    monkeypatch.setenv("D4H_PAT", "test-pat")
+    monkeypatch.setenv("D4H_CONTEXT", "team")
+    monkeypatch.setenv("D4H_CONTEXT_ID", "")
+
+    session = MagicMock()
+    session.request.return_value = _mock_response(
+        json_data={
+            "officers": [{"owner": {"resourceType": "Organisation", "id": 1}}],
+            "members": [{"owner": {"resourceType": "Team", "id": 42}}],
+        }
+    )
+
+    client = D4HClient(session=session)
+    assert (client.context, client.context_id) == ("team", "42")
+
+
+def test_context_id_without_context_raises(monkeypatch):
+    monkeypatch.setenv("D4H_PAT", "test-pat")
+    monkeypatch.delenv("D4H_CONTEXT", raising=False)
+    monkeypatch.delenv("D4H_CONTEXT_ID", raising=False)
+    with pytest.raises(ValueError, match="context .* is required"):
+        D4HClient(context_id="42", session=MagicMock())
+
+
+def test_required_context_mismatch_raises(monkeypatch):
+    monkeypatch.setenv("D4H_PAT", "test-pat")
+    monkeypatch.setenv("D4H_CONTEXT", "team")
+    monkeypatch.delenv("D4H_CONTEXT_ID", raising=False)
+
+    session = MagicMock()
+    session.request.return_value = _mock_response(
+        json_data={
+            "officers": [{"owner": {"resourceType": "Organisation", "id": 1}}],
+            "members": [],
+        }
+    )
+    with pytest.raises(ValueError, match="No team contexts"):
+        D4HClient(session=session)
+
+
+def test_get_paginated_positive_total_size_and_dedupe():
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(json_data={"results": [{"id": 1}, {"id": 2}], "page": 0, "pageSize": 2, "totalSize": 3}),
+        _mock_response(json_data={"results": [{"id": 2}, {"id": 3}], "page": 1, "pageSize": 2, "totalSize": 3}),
+    ]
+    client = _make_client(session=session)
+
+    items = client.get_paginated("events", size=2)
+    assert [i["id"] for i in items] == [1, 2, 3]
+    assert session.request.call_count == 2
+    assert session.request.call_args_list[0].kwargs["params"]["page"] == 0
+    assert session.request.call_args_list[1].kwargs["params"]["page"] == 1
+
+
+def test_get_paginated_unknown_total_size_minus_one():
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(json_data={"results": [{"id": 10}, {"id": 11}], "page": 0, "pageSize": 2, "totalSize": -1}),
+        _mock_response(json_data={"results": [{"id": 12}], "page": 1, "pageSize": 2, "totalSize": -1}),
+    ]
+    client = _make_client(session=session)
+
+    items = client.get_paginated("tags", size=2)
+    assert [i["id"] for i in items] == [10, 11, 12]
+    assert session.request.call_count == 2
+
+
+def test_get_request_raises_on_truncation_and_minus_one_full_page():
+    session = MagicMock()
+    client = _make_client(session=session)
+
+    session.request.return_value = _mock_response(
+        json_data={"results": [{"id": 1}, {"id": 2}], "page": 0, "pageSize": 2, "totalSize": 5}
+    )
+    with pytest.raises(D4HAPIError, match="truncated"):
+        client.get_request("events")
+
+    session.request.return_value = _mock_response(
+        json_data={"results": [{"id": 1}, {"id": 2}], "page": 0, "pageSize": 2, "totalSize": -1}
+    )
+    with pytest.raises(D4HAPIError, match="truncated"):
+        client.get_request("events")
+
+
+def test_retry_on_429_numeric_and_503_http_date():
+    future_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3), usegmt=True)
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(status_code=429, text="slow down", headers={"Retry-After": "1.5"}),
+        _mock_response(status_code=503, text="unavailable", headers={"Retry-After": future_date}),
+        _mock_response(status_code=200, json_data={"ok": True}),
+    ]
+    client = _make_client(session=session, max_retries=3)
+
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        result = client.post_request("team/123/events/1/tags", json_data={"tagIds": [1]}, nocontext=True)
+
+    assert result == {"ok": True}
+    assert mock_sleep.call_count == 2
+    assert mock_sleep.call_args_list[0].args[0] == 1.5
+    assert 0.0 <= mock_sleep.call_args_list[1].args[0] <= 4.0
+
+
+def test_no_retry_on_400_or_409_and_captures_trace_id():
+    session = MagicMock()
+    client = _make_client(session=session, max_retries=3)
+
+    for code in (400, 409):
+        session.request.reset_mock()
+        session.request.return_value = _mock_response(
+            status_code=code,
+            text=f"error {code}",
+            headers={"x-trace-id": f"trace-{code}"},
+        )
+        with patch("d4h_client.time.sleep") as mock_sleep:
+            with pytest.raises(D4HAPIError) as exc_info:
+                client.post_request("team/123/events/1/tags", json_data={"tagIds": [1]}, nocontext=True)
+
+        assert session.request.call_count == 1
+        mock_sleep.assert_not_called()
+        assert exc_info.value.status_code == code
+        assert exc_info.value.trace_id == f"trace-{code}"
+        assert f"trace-{code}" in str(exc_info.value)
+
+
+def test_write_helpers_validate_ids_and_dedupe_tag_ids():
+    session = MagicMock()
+    session.request.return_value = _mock_response(json_data={"id": 55})
+    client = _make_client(session=session)
+
+    with pytest.raises(ValueError, match="team_id"):
+        client.set_activity_tags(0, "events", 55, [1])
+    with pytest.raises(ValueError, match="team_id"):
+        client.set_activity_tags(-1, "events", 55, [1])
+    with pytest.raises(ValueError, match="activity_id"):
+        client.set_activity_tags(123, "events", 0, [1])
+    with pytest.raises(ValueError, match="tag_id"):
+        client.set_activity_tags(123, "events", 55, [1, 0])
+    with pytest.raises(ValueError, match="tag_id"):
+        client.set_activity_tags(123, "events", 55, [1, -5])
+
+    client.set_activity_tags(123, "events", 55, [1, 2, 1])
+    assert session.request.call_args.args[1].endswith("/v3/team/123/events/55/tags")
+    assert session.request.call_args.kwargs["json"] == {"tagIds": [1, 2]}
+
+    # Global 32-char hex ID allowed for publish & approval, rejected for tags
+    hex_id = "0123456789abcdef0123456789abcdef"
+    with pytest.raises(ValueError, match="team_id"):
+        client.set_activity_tags(hex_id, "events", 55, [1])
+    client.set_activity_published(hex_id, "events", 55, False)
+    assert session.request.call_args.args[1].endswith(f"/v3/team/{hex_id}/events/55/publish")
+    client.set_activity_approval(hex_id, "incidents", 55, True)
+    assert session.request.call_args.args[1].endswith(f"/v3/team/{hex_id}/incidents/55/approval")
+
+
+def test_list_activities_forwards_extra_filters_and_get_tag_catalog_removed():
+    session = MagicMock()
+    session.request.return_value = _mock_response(
+        json_data={"results": [{"id": 1}], "page": 0, "pageSize": 1000, "totalSize": 1}
+    )
+    client = _make_client(session=session)
+
+    assert not hasattr(client, "get_tag_catalog")
+
+    items = client.list_activities(
+        "exercise",
+        starts_after="2026-01-01T00:00:00Z",
+        ends_before="2026-01-31T23:59:59Z",
+        include_ongoing=True,
+        team_id=123,
+    )
+    assert items == [{"id": 1}]
+    assert session.request.call_args.args[1].endswith("/v3/team/123/exercises")
+    assert session.request.call_args.kwargs["params"] == {
+        "starts_after": "2026-01-01T00:00:00Z",
+        "ends_before": "2026-01-31T23:59:59Z",
+        "include_ongoing": True,
+        "team_id": 123,
+        "size": 1000,
+        "page": 0,
+    }
