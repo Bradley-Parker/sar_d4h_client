@@ -185,6 +185,13 @@ class D4HClient:
         retry_unsafe: bool = False,
     ) -> requests.Response:
         url = self._build_url(endpoint, nocontext=nocontext)
+        # D4H validates query booleans as "true"|"1"|"false"|"0"; requests would send "True"/"False".
+        if query:
+            query = {
+                k: (str(v).lower() if isinstance(v, bool) else v)
+                for k, v in query.items()
+                if v is not None
+            }
         # HTTP 429 is rejected before processing and is always safe to retry.
         # HTTP 503 and transport errors may be ambiguous on non-idempotent POST/PATCH,
         # so only retry them for safe methods or when the caller opts in via retry_unsafe=True.

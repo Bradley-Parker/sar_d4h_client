@@ -343,8 +343,24 @@ def test_list_activities_forwards_extra_filters_and_get_tag_catalog_removed():
     assert session.request.call_args.kwargs["params"] == {
         "starts_after": "2026-01-01T00:00:00Z",
         "ends_before": "2026-01-31T23:59:59Z",
-        "include_ongoing": True,
+        "include_ongoing": "true",
         "team_id": 123,
         "size": 1000,
         "page": 0,
+    }
+
+
+def test_query_booleans_serialized_lowercase():
+    from unittest.mock import MagicMock
+    import d4h_client as m
+    c = m.D4HClient.__new__(m.D4HClient)
+    c._max_retries = 0
+    c._headers = {}
+    c._build_url = lambda *a, **k: "http://x/"
+    resp = MagicMock(status_code=200)
+    c._session = MagicMock()
+    c._session.request.return_value = resp
+    c._request("GET", "events", query={"include_ongoing": True, "deleted": False, "skip": None, "size": 5})
+    assert c._session.request.call_args.kwargs["params"] == {
+        "include_ongoing": "true", "deleted": "false", "size": 5,
     }
