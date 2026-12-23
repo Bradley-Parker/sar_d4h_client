@@ -138,6 +138,11 @@ roster = client.get_operational_members(
 
 Context resolution order: constructor args → env vars → `whoami` (prefer organisation unless `D4H_CONTEXT=team` / `context="team"` is specified).
 
+### Behavior Changes in `0.1.0`
+
+- **Truncation raises in `get_request()`**: Previously, `get_request()` silently returned page 0 when `totalSize == -1` with a full page. It now raises `D4HAPIError` whenever a paginated response is truncated (`totalSize > pageSize` or `totalSize == -1` with a full page). All built-in list helpers (`list_members`, `list_tags`, `list_events`, `list_exercises`, `list_incidents`, `list_activities`, `get_all_attendees`, and callers like `get_members_by_email` / `get_members_by_name_keys`) now use `get_paginated()`. External callers querying paginated list endpoints directly should switch to `get_paginated()`.
+- **Retry & idempotency semantics**: `GET` (and other safe methods) retry HTTP `429`, HTTP `503`, and transient transport errors (`ConnectionError`, `Timeout`, `ChunkedEncodingError`) with backoff. Generic `post_request()` / `patch_request()` retry HTTP `429` (rejected before processing) by default, and only retry HTTP `503` or transport errors when `retry_unsafe=True` (enabled on the state-setting `set_activity_tags`, `set_activity_published`, and `set_activity_approval` helpers).
+
 ### Probe & Costing PoC
 
 From this directory (or any cwd with a usable `.env`):

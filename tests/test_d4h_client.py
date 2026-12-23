@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from d4h_client import D4HAPIError, D4HClient
 
@@ -110,6 +112,32 @@ def test_get_paginated_positive_total_size_and_dedupe():
     assert session.request.call_args_list[1].kwargs["params"]["page"] == 1
 
 
+def test_get_paginated_handles_forward_page_drift_and_stops_on_all_duplicate_page(caplog):
+    session = MagicMock()
+    session.request.side_effect = [
+        _mock_response(json_data={"results": [{"id": 1}, {"id": 2}], "page": 0, "pageSize": 2, "totalSize": 4}),
+        _mock_response(json_data={"results": [{"id": 2}, {"id": 3}], "page": 1, "pageSize": 2, "totalSize": 4}),
+        _mock_response(json_data={"results": [{"id": 4}], "page": 2, "pageSize": 2, "totalSize": 4}),
+    ]
+    client = _make_client(session=session)
+
+    items = client.get_paginated("events", size=2)
+    assert [i["id"] for i in items] == [1, 2, 3, 4]
+    assert session.request.call_count == 3
+
+    # Full page of only duplicate IDs stops cleanly with a warning instead of looping forever
+    session.request.reset_mock()
+    session.request.side_effect = [
+        _mock_response(json_data={"results": [{"id": 1}, {"id": 2}], "page": 0, "pageSize": 2, "totalSize": 10}),
+        _mock_response(json_data={"results": [{"id": 1}, {"id": 2}], "page": 1, "pageSize": 2, "totalSize": 10}),
+    ]
+    with caplog.at_level(logging.WARNING, logger="d4h_client"):
+        items = client.get_paginated("events", size=2)
+    assert [i["id"] for i in items] == [1, 2]
+    assert session.request.call_count == 2
+    assert "0 new unique IDs" in caplog.text
+
+
 def test_get_paginated_unknown_total_size_minus_one():
     session = MagicMock()
     session.request.side_effect = [
@@ -140,7 +168,7 @@ def test_get_request_raises_on_truncation_and_minus_one_full_page():
         client.get_request("events")
 
 
-def test_retry_on_429_numeric_and_503_http_date():
+def test_retry_on_429_numeric_and_503_http_date(caplog):
     future_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3), usegmt=True)
     session = MagicMock()
     session.request.side_effect = [
@@ -150,13 +178,88 @@ def test_retry_on_429_numeric_and_503_http_date():
     ]
     client = _make_client(session=session, max_retries=3)
 
-    with patch("d4h_client.time.sleep") as mock_sleep:
-        result = client.post_request("team/123/events/1/tags", json_data={"tagIds": [1]}, nocontext=True)
+    with caplog.at_level(logging.INFO, logger="d4h_client"), patch("d4h_client.time.sleep") as mock_sleep:
+        result = client.post_request(
+            "team/123/events/1/tags",
+            json_data={"tagIds": [1]},
+            nocontext=True,
+            retry_unsafe=True,
+        )
 
     assert result == {"ok": True}
     assert mock_sleep.call_count == 2
     assert mock_sleep.call_args_list[0].args[0] == 1.5
     assert 0.0 <= mock_sleep.call_args_list[1].args[0] <= 4.0
+    assert "HTTP 429" in caplog.text
+    assert "HTTP 503" in caplog.text
+
+
+def test_post_request_default_retries_429_only_not_503_or_transport_error():
+    session = MagicMock()
+    client = _make_client(session=session, max_retries=2)
+
+    # 429 is rejected before processing and is retried on generic POST
+    session.request.side_effect = [
+        _mock_response(status_code=429, text="rate limit", headers={"Retry-After": "0.5"}),
+        _mock_response(status_code=200, json_data={"id": 1}),
+    ]
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        assert client.post_request("events", json_data={"reference": "EV"}) == {"id": 1}
+    assert session.request.call_count == 2
+    mock_sleep.assert_called_once_with(0.5)
+
+    # 503 is NOT retried by default on generic POST
+    session.request.reset_mock()
+    session.request.side_effect = [_mock_response(status_code=503, text="upstream down")]
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        with pytest.raises(D4HAPIError) as exc_info:
+            client.post_request("events", json_data={"reference": "EV"})
+    assert exc_info.value.status_code == 503
+    assert session.request.call_count == 1
+    mock_sleep.assert_not_called()
+
+    # Transport errors are NOT retried by default on generic POST
+    session.request.reset_mock()
+    session.request.side_effect = requests.exceptions.Timeout("read timed out")
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        with pytest.raises(requests.exceptions.Timeout):
+            client.post_request("events", json_data={"reference": "EV"})
+    assert session.request.call_count == 1
+    mock_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        requests.exceptions.ConnectionError("conn reset"),
+        requests.exceptions.Timeout("timed out"),
+        requests.exceptions.ChunkedEncodingError("chunk broken"),
+    ],
+)
+def test_retries_transport_errors_on_get_and_idempotent_activity_writes(exc):
+    session = MagicMock()
+    client = _make_client(session=session, max_retries=2)
+
+    # GET retries transient transport error
+    session.request.side_effect = [exc, _mock_response(json_data={"id": 1})]
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        assert client.get_request("teams/123") == {"id": 1}
+    assert session.request.call_count == 2
+    mock_sleep.assert_called_once_with(1.0)
+
+    # set_activity_tags / set_activity_published opt in via retry_unsafe=True
+    session.request.reset_mock()
+    session.request.side_effect = [exc, _mock_response(json_data={"published": True})]
+    with patch("d4h_client.time.sleep") as mock_sleep:
+        assert client.set_activity_published(123, "events", 55, True) == {"published": True}
+    assert session.request.call_count == 2
+    mock_sleep.assert_called_once_with(1.0)
+
+
+def test_parse_retry_after_logs_warning_when_clamped(caplog):
+    with caplog.at_level(logging.WARNING, logger="d4h_client"):
+        assert D4HClient._parse_retry_after("120") == 60.0
+    assert "clamping backoff to 60.0s" in caplog.text
 
 
 def test_no_retry_on_400_or_409_and_captures_trace_id():
@@ -181,6 +284,12 @@ def test_no_retry_on_400_or_409_and_captures_trace_id():
         assert f"trace-{code}" in str(exc_info.value)
 
 
+@pytest.mark.parametrize("bad_val", [1.9, -1.5, float("nan"), float("inf"), "1.9", "abc", True, 0, -5])
+def test_validate_positive_int_rejects_non_integral_and_invalid_values(bad_val):
+    with pytest.raises(ValueError, match="tag_id"):
+        D4HClient._validate_positive_int(bad_val, "tag_id")
+
+
 def test_write_helpers_validate_ids_and_dedupe_tag_ids():
     session = MagicMock()
     session.request.return_value = _mock_response(json_data={"id": 55})
@@ -196,6 +305,8 @@ def test_write_helpers_validate_ids_and_dedupe_tag_ids():
         client.set_activity_tags(123, "events", 55, [1, 0])
     with pytest.raises(ValueError, match="tag_id"):
         client.set_activity_tags(123, "events", 55, [1, -5])
+    with pytest.raises(ValueError, match="tag_id"):
+        client.set_activity_tags(123, "events", 55, [1.9])
 
     client.set_activity_tags(123, "events", 55, [1, 2, 1])
     assert session.request.call_args.args[1].endswith("/v3/team/123/events/55/tags")

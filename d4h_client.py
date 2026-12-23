@@ -12,6 +12,8 @@ D4H_CONTEXT + D4H_CONTEXT_ID, else resolve via whoami (prefer organisation).
 from __future__ import annotations
 
 import email.utils
+import logging
+import math
 import os
 import re
 import time
@@ -22,9 +24,17 @@ import requests
 
 from name_utils import name_match_keys
 
+logger = logging.getLogger(__name__)
+
 _GLOBAL_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _MAX_INT32 = 2147483647
 _VALID_CONTEXTS = ("team", "organisation", "admin")
+_SAFE_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+_RETRYABLE_TRANSPORT_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
 
 
 class D4HClient:
@@ -111,16 +121,35 @@ class D4HClient:
             if target.tzinfo is None:
                 target = target.replace(tzinfo=timezone.utc)
             seconds = (target - datetime.now(timezone.utc)).total_seconds()
+        if seconds > 60.0:
+            logger.warning(
+                "Retry-After header requested %.1fs; clamping backoff to 60.0s (raw=%r).",
+                seconds,
+                value,
+            )
         return max(0.0, min(seconds, 60.0))
 
     @staticmethod
-    def _validate_positive_int(value: int | str, field_name: str) -> int:
+    def _validate_positive_int(value: int | str | float, field_name: str) -> int:
         if isinstance(value, bool):
             raise ValueError(f"{field_name} must be a positive integer, got bool {value!r}.")
-        try:
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                raise ValueError(
+                    f"{field_name} must be a positive integer, got non-integral float {value!r}."
+                )
             parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"{field_name} must be a positive integer, got {value!r}.") from exc
+        elif isinstance(value, str):
+            try:
+                parsed = int(value.strip(), 10)
+            except ValueError as exc:
+                raise ValueError(
+                    f"{field_name} must be a positive integer, got {value!r}."
+                ) from exc
+        else:
+            raise ValueError(f"{field_name} must be a positive integer, got {value!r}.")
         if parsed <= 0 or parsed > _MAX_INT32:
             raise ValueError(
                 f"{field_name} must be between 1 and {_MAX_INT32}, got {parsed}."
@@ -153,22 +182,57 @@ class D4HClient:
         query: dict[str, Any] | None = None,
         json_data: Any = None,
         nocontext: bool = False,
+        retry_unsafe: bool = False,
     ) -> requests.Response:
         url = self._build_url(endpoint, nocontext=nocontext)
+        # HTTP 429 is rejected before processing and is always safe to retry.
+        # HTTP 503 and transport errors may be ambiguous on non-idempotent POST/PATCH,
+        # so only retry them for safe methods or when the caller opts in via retry_unsafe=True.
+        can_retry_ambiguous = (method.upper() in _SAFE_HTTP_METHODS) or retry_unsafe
 
         for attempt in range(self._max_retries + 1):
-            resp = self._session.request(
-                method,
-                url,
-                headers=self._headers,
-                params=query,
-                json=json_data,
-                timeout=self.DEFAULT_TIMEOUT,
+            try:
+                resp = self._session.request(
+                    method,
+                    url,
+                    headers=self._headers,
+                    params=query,
+                    json=json_data,
+                    timeout=self.DEFAULT_TIMEOUT,
+                )
+            except _RETRYABLE_TRANSPORT_ERRORS as exc:
+                if can_retry_ambiguous and attempt < self._max_retries:
+                    delay = min(2.0 ** attempt, 30.0)
+                    logger.info(
+                        "Retrying %s %s (attempt %d/%d) after %.2fs due to %s: %s",
+                        method,
+                        url,
+                        attempt + 1,
+                        self._max_retries,
+                        delay,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+
+            should_retry_status = resp.status_code == 429 or (
+                resp.status_code == 503 and can_retry_ambiguous
             )
-            if resp.status_code in (429, 503) and attempt < self._max_retries:
+            if should_retry_status and attempt < self._max_retries:
                 delay = self._parse_retry_after(resp.headers.get("Retry-After"))
                 if delay is None:
                     delay = min(2.0 ** attempt, 30.0)
+                logger.info(
+                    "Retrying %s %s (attempt %d/%d) after %.2fs due to HTTP %d",
+                    method,
+                    url,
+                    attempt + 1,
+                    self._max_retries,
+                    delay,
+                    resp.status_code,
+                )
                 time.sleep(delay)
                 continue
 
@@ -229,7 +293,6 @@ class D4HClient:
 
         all_items: list[dict[str, Any]] = []
         seen_ids: set[Any] = set()
-        raw_count = 0
         page = 0
 
         while True:
@@ -237,6 +300,9 @@ class D4HClient:
             resp = self._request("GET", endpoint, query=page_query, nocontext=nocontext)
             payload = resp.json()
 
+            # Some unpaginated D4H endpoints return a bare JSON array with no page/pageSize/
+            # totalSize wrapper metadata and cannot be paged further. Note that if an endpoint
+            # ever silently capped a bare list to `size`, items beyond `size` would not be fetched.
             if isinstance(payload, list):
                 return payload
 
@@ -252,6 +318,7 @@ class D4HClient:
                 else page_size_req
             )
 
+            added_in_batch = 0
             for item in batch:
                 if isinstance(item, dict) and "id" in item:
                     item_id = item["id"]
@@ -259,15 +326,22 @@ class D4HClient:
                         continue
                     seen_ids.add(item_id)
                 all_items.append(item)
+                added_in_batch += 1
 
-            raw_count += len(batch)
-
-            if not batch:
+            # Offset pagination under concurrent writes/deletions is best-effort per D4H docs.
+            # Stop on a short/empty page, when unique items reach totalSize (so forward page drift
+            # producing duplicate IDs does not terminate early), or if a full page adds no new items.
+            if not batch or len(batch) < effective_page_size:
                 break
-            if isinstance(total_size, int) and total_size >= 0:
-                if raw_count >= total_size or len(batch) < effective_page_size:
-                    break
-            elif len(batch) < effective_page_size:
+            if added_in_batch == 0:
+                logger.warning(
+                    "Pagination for %s page %d returned %d items with 0 new unique IDs; stopping to avoid loop.",
+                    endpoint,
+                    page,
+                    len(batch),
+                )
+                break
+            if isinstance(total_size, int) and total_size >= 0 and len(all_items) >= total_size:
                 break
 
             page += 1
@@ -281,6 +355,7 @@ class D4HClient:
         query: dict[str, Any] | None = None,
         *,
         nocontext: bool = False,
+        retry_unsafe: bool = False,
     ) -> Any:
         resp = self._request(
             "POST",
@@ -288,6 +363,7 @@ class D4HClient:
             query=query,
             json_data=json_data,
             nocontext=nocontext,
+            retry_unsafe=retry_unsafe,
         )
         if resp.content:
             try:
@@ -303,6 +379,7 @@ class D4HClient:
         query: dict[str, Any] | None = None,
         *,
         nocontext: bool = False,
+        retry_unsafe: bool = False,
     ) -> Any:
         resp = self._request(
             "PATCH",
@@ -310,6 +387,7 @@ class D4HClient:
             query=query,
             json_data=json_data,
             nocontext=nocontext,
+            retry_unsafe=retry_unsafe,
         )
         if resp.content:
             try:
@@ -513,6 +591,7 @@ class D4HClient:
             endpoint,
             json_data={"tagIds": validated_tag_ids},
             nocontext=True,
+            retry_unsafe=True,
         )
 
     def set_activity_published(
@@ -534,6 +613,7 @@ class D4HClient:
             endpoint,
             json_data={"published": bool(published)},
             nocontext=True,
+            retry_unsafe=True,
         )
 
     def set_activity_approval(
@@ -555,6 +635,7 @@ class D4HClient:
             endpoint,
             json_data={"approval": bool(approval)},
             nocontext=True,
+            retry_unsafe=True,
         )
 
     def get_members_by_email(self) -> dict[str, dict[str, Any]]:
@@ -606,6 +687,24 @@ class D4HClient:
     def whoami(self) -> dict[str, Any]:
         return self.get_request("whoami", nocontext=True)
 
+    @staticmethod
+    def _pick_single_context(
+        candidates: list[tuple[str, str]],
+        label: str,
+        *,
+        require_present: bool = False,
+    ) -> tuple[str, str]:
+        if not candidates:
+            if require_present:
+                raise ValueError(f"No {label} contexts available in whoami.")
+            raise ValueError("No organisation or team contexts in whoami.")
+        if len(candidates) > 1:
+            raise ValueError(
+                f"Multiple {label} contexts ({len(candidates)}). "
+                "Pass context= and context_id= explicitly."
+            )
+        return candidates[0]
+
     def resolve_context(
         self,
         *,
@@ -632,42 +731,17 @@ class D4HClient:
         if required_context is not None:
             req = required_context.strip().lower()
             if req == "organisation":
-                if not org_contexts:
-                    raise ValueError("No organisation contexts available in whoami.")
-                if len(org_contexts) > 1:
-                    raise ValueError(
-                        f"Multiple organisation contexts ({len(org_contexts)}). "
-                        "Pass context= and context_id= explicitly."
-                    )
-                return org_contexts[0]
+                return self._pick_single_context(org_contexts, "organisation", require_present=True)
             if req == "team":
-                if not team_contexts:
-                    raise ValueError("No team contexts available in whoami.")
-                if len(team_contexts) > 1:
-                    raise ValueError(
-                        f"Multiple team contexts ({len(team_contexts)}). "
-                        "Pass context= and context_id= explicitly."
-                    )
-                return team_contexts[0]
+                return self._pick_single_context(team_contexts, "team", require_present=True)
             raise ValueError(
                 f"Cannot auto-resolve context '{required_context}'. Pass context_id= explicitly."
             )
 
         if prefer_organisation and org_contexts:
-            if len(org_contexts) > 1:
-                raise ValueError(
-                    f"Multiple organisation contexts ({len(org_contexts)}). "
-                    "Pass context= and context_id= explicitly."
-                )
-            return org_contexts[0]
-
+            return self._pick_single_context(org_contexts, "organisation")
         if team_contexts:
-            if len(team_contexts) > 1:
-                raise ValueError(
-                    f"Multiple team contexts ({len(team_contexts)}). "
-                    "Pass context= and context_id= explicitly."
-                )
-            return team_contexts[0]
+            return self._pick_single_context(team_contexts, "team")
 
         raise ValueError("No organisation or team contexts in whoami.")
 
