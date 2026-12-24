@@ -4,10 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sar-d4h-client"
-version = "0.0.0"
+version = "0.1.0"
 description = "Shared D4H Team Manager API v3 client for SAR tooling (raw / unreleased)."
 requires-python = ">=3.9"
 dependencies = ["requests>=2.28.0"]
 
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
 [tool.setuptools]
 py-modules = ["d4h_client", "d4h_probe", "name_utils", "d4h_costing"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
