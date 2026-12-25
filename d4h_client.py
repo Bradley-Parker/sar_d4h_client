@@ -699,6 +699,76 @@ class D4HClient:
     def whoami(self) -> dict[str, Any]:
         return self.get_request("whoami", nocontext=True)
 
+    def get_context_whoami(self) -> dict[str, Any]:
+        """Retrieve credential access details for the active context."""
+        return self.get_request("whoami")
+
+    def get_context_permissions(self) -> dict[str, dict[str, bool]]:
+        """Return the context permissions mapping from GET /v3/{context}/{contextId}/whoami."""
+        resp = self.get_context_whoami()
+        if not isinstance(resp, dict):
+            return {}
+        context_block = resp.get("context")
+        if not isinstance(context_block, dict):
+            return {}
+        permissions = context_block.get("permissions")
+        return permissions if isinstance(permissions, dict) else {}
+
+    @staticmethod
+    def has_permission(permissions: dict[str, Any], resource: str, action: str) -> bool:
+        """Safely check whether permissions[resource][action] is truthy."""
+        if not isinstance(permissions, dict):
+            return False
+        block = permissions.get(resource)
+        if not isinstance(block, dict):
+            return False
+        return bool(block.get(action))
+
+    def list_custom_fields(
+        self,
+        *,
+        target_resource_type: str | list[str] | None = None,
+        archived: bool | None = None,
+        restricted: str | None = None,
+        member_privacy: str | None = None,
+        size: int = DEFAULT_PAGE_SIZE,
+        **extra_query: Any,
+    ) -> list[dict[str, Any]]:
+        """List custom field definitions in the current context."""
+        query: dict[str, Any] = {**extra_query}
+        if target_resource_type is not None:
+            query["target_resource_type"] = target_resource_type
+        if archived is not None:
+            query["archived"] = archived
+        if restricted is not None:
+            query["restricted"] = restricted
+        if member_privacy is not None:
+            query["member_privacy"] = member_privacy
+        return self.get_paginated("custom-fields", query=query, size=size)
+
+    def get_custom_field(self, custom_field_id: int | str) -> dict[str, Any]:
+        """Retrieve one custom field definition by numeric ID."""
+        validated_id = self._validate_positive_int(custom_field_id, "custom_field_id")
+        return self.get_request(f"custom-fields/{validated_id}")
+
+    @staticmethod
+    def extract_custom_field_value(resource: dict[str, Any], custom_field_id: int | str) -> Any:
+        """Extract the value for custom_field_id from a resource's customFieldValues list."""
+        target = str(custom_field_id)
+        items = resource.get("customFieldValues")
+        if not isinstance(items, list):
+            return None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cf = item.get("customField")
+            if not isinstance(cf, dict):
+                continue
+            cf_id = cf.get("id")
+            if cf_id is not None and str(cf_id) == target:
+                return item.get("value")
+        return None
+
     @staticmethod
     def _pick_single_context(
         candidates: list[tuple[str, str]],
@@ -759,6 +829,47 @@ class D4HClient:
 
     def get_member(self, member_id: int | str) -> dict[str, Any]:
         return self.get_request(f"members/{member_id}")
+
+    def update_member(
+        self,
+        member_id: int | str,
+        payload: dict[str, Any],
+        *,
+        retry_unsafe: bool = False,
+    ) -> dict[str, Any]:
+        """Update a member via PATCH /v3/{context}/{contextId}/members/{member_id}."""
+        validated_id = self._validate_positive_int(member_id, "member_id")
+        return self.patch_request(
+            f"members/{validated_id}",
+            json_data=payload,
+            retry_unsafe=retry_unsafe,
+        )
+
+    def set_member_custom_field(
+        self,
+        member_id: int | str,
+        custom_field_id: int | str,
+        value: str | list[int] | None,
+    ) -> dict[str, Any]:
+        """Set or clear (value=None) one custom field on a member without touching others."""
+        validated_member_id = self._validate_positive_int(member_id, "member_id")
+        validated_field_id = self._validate_positive_int(custom_field_id, "custom_field_id")
+        if isinstance(value, list):
+            if not value:
+                raise ValueError(
+                    "custom field option list cannot be empty; pass None to clear the field."
+                )
+            validated_value: str | list[int] | None = [
+                self._validate_positive_int(option_id, "custom_field_option_id")
+                for option_id in value
+            ]
+        else:
+            validated_value = value
+        return self.update_member(
+            validated_member_id,
+            {"customFieldValues": [{"id": validated_field_id, "value": validated_value}]},
+            retry_unsafe=True,
+        )
 
     # --- Attendance helpers ---
 
