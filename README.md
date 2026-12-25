@@ -109,13 +109,14 @@ roster = client.get_operational_members(
 | `D4HClient(...)` | Auth (`User-Agent`, `base_url`), `Session`, `429`/`503` `Retry-After` backoff, context resolution |
 | `get_request` / `post_request` / `patch_request` | Core HTTP helpers (`x-trace-id` captured on errors) |
 | `get_paginated` | Full multi-page list fetching (handles `totalSize == -1` and duplicate IDs) |
-| `list_members` / `get_member` | Paginated member listing and single-member fetch |
+| `list_members` / `get_member` / `update_member` | Paginated member listing, single-member fetch, and member PATCH update |
+| `list_custom_fields` / `get_custom_field` / `set_member_custom_field` / `extract_custom_field_value` | Custom field definitions, value extraction, and single-field member PATCH |
 | `list_tags` | Paginated tag catalog listing |
 | `list_events` / `list_exercises` / `list_incidents` / `list_activities` | Paginated activity queries with date, status, and tag filters |
 | `set_activity_tags` / `set_activity_published` / `set_activity_approval` | Team-scoped activity write endpoints with ID validation |
 | `get_members_by_email` / `get_members_by_name_keys` | Indexes for matching |
 | `get_team` / `get_team_id_to_title` | Team metadata |
-| `whoami` / `resolve_context` | Context discovery |
+| `whoami` / `get_context_whoami` / `get_context_permissions` / `has_permission` / `resolve_context` | Context discovery and permission checks |
 | `get_operational_members` | Normalized operational roster |
 | `get_all_attendees` / `get_attendee_member_details` | Paginated incident attendance |
 | `member_email` / `member_name` | Field helpers |

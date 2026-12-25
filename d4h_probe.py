@@ -123,6 +123,34 @@ def main() -> int:
         print(json.dumps(summarize_member(sample, title), indent=2))
         print()
 
+    print("Member permissions (context whoami):")
+    try:
+        permissions = client.get_context_permissions()
+        member_perms = permissions.get("Member") if isinstance(permissions, dict) else None
+        if isinstance(member_perms, dict):
+            print(json.dumps(member_perms, indent=2, sort_keys=True))
+        else:
+            print("  (not present in context whoami response)")
+    except D4HAPIError as exc:
+        print(f"  get_context_permissions failed: {exc}")
+    print()
+
+    print("Member custom fields (unarchived):")
+    try:
+        fields = client.list_custom_fields(target_resource_type="Member", archived=False)
+        if not fields:
+            print("  (none)")
+        for field in fields:
+            owner = field.get("owner") or {}
+            owner_label = f"{owner.get('resourceType', '?')}:{owner.get('id', '?')}"
+            print(
+                f"  {field.get('id'):>6}  {field.get('title')!r} "
+                f"type={field.get('type')} restricted={field.get('restricted')} owner={owner_label}"
+            )
+    except D4HAPIError as exc:
+        print(f"  list_custom_fields failed: {exc}")
+    print()
+
     return 0
 
 
